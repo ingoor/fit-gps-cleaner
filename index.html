@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FIT GPS Cleaner</title>
+<style>
+:root{--bg:#fafaf9;--fg:#1c1917;--mut:#78716c;--card:#fff;--bd:#d6d3d1;--ac:#0f766e;--acfg:#fff;--bad:#dc2626;--good:#16a34a}
+@media(prefers-color-scheme:dark){:root{--bg:#1c1917;--fg:#f5f5f4;--mut:#a8a29e;--card:#292524;--bd:#44403c;--ac:#2dd4bf;--acfg:#042f2e;--bad:#f87171;--good:#4ade80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:860px;margin:0 auto;padding:28px 16px 48px}
+h1{font-size:24px;margin:0 0 4px}p.sub{color:var(--mut);margin:0 0 20px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin-bottom:16px}
+#drop{border:2px dashed var(--bd);text-align:center;padding:36px 16px;cursor:pointer}
+#drop.on{border-color:var(--ac)}
+.row{display:flex;flex-wrap:wrap;gap:16px;align-items:end}
+label{display:block;font-size:13px;color:var(--mut)}
+input[type=number]{width:90px;padding:6px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--fg)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.stat b{display:block;font-size:22px}.stat span{font-size:13px;color:var(--mut)}
+.plots{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+canvas{width:100%;height:260px;border:1px solid var(--bd);border-radius:8px}
+.tip{display:inline-block;width:16px;height:16px;line-height:14px;text-align:center;border:1px solid var(--mut);border-radius:50%;font:italic 600 11px Georgia,serif;color:var(--mut);cursor:help;margin-left:4px;vertical-align:middle}
+.tip:hover,.tip:focus{color:var(--ac);border-color:var(--ac);outline:0}
+#tt{position:fixed;display:none;max-width:320px;background:var(--fg);color:var(--bg);padding:10px 12px;border-radius:8px;font-size:13px;line-height:1.45;z-index:10;pointer-events:none;box-shadow:0 4px 16px rgba(0,0,0,.3)}
+button{background:var(--ac);color:var(--acfg);border:0;border-radius:8px;padding:10px 18px;font:600 15px inherit;cursor:pointer}
+.msg{color:var(--mut);font-size:14px}.err{color:var(--bad)}.hide{display:none}
+</style></head><body><main>
+<h1>FIT GPS Cleaner</h1>
+<p class="sub">Removes GPS "teleport" sections from a Garmin FIT file. Everything runs in your browser; nothing is uploaded.</p>
+
+<div class="card" id="drop"><b>Drop a .fit file here</b> or click to choose
+<input type="file" id="file" accept=".fit" class="hide"></div>
+<div id="err" class="err"></div>
+
+<div id="res" class="hide">
+ <div class="card"><label>Activity details (read only)</label><div class="stats" id="det" style="margin-top:8px"></div></div>
+ <div class="card row">
+  <div><label>Jump size (km) <i class="tip" tabindex="0" data-tip="The distance between two consecutive GPS points that counts as a jump. A walker cannot move this far between two samples taken seconds apart, so the track is cut here into separate pieces. Lower it (e.g. 0.5) to catch smaller glitches. Raise it if genuine movement is being cut, for example after a drive while the watch was paused. Default: 2 km.">i</i><br><input type="number" id="jump" value="2" min="0.1" step="0.5"></label></div>
+  <div><label>Same-place radius (km) <i class="tip" tabindex="0" data-tip="After the track is cut into pieces, pieces whose centres are closer than this distance count as the same place and are grouped together. The group with the most GPS points is treated as your real track, and every piece outside it is treated as a wrong location. Raise it if your real trip covers a large area (pieces farther apart than this would count as different places). Lower it if wrong locations lie close to the real track. Default: 50 km.">i</i><br><input type="number" id="clus" value="50" min="1" step="5"></label></div>
+ </div>
+ <div class="card stats" id="stats"></div>
+ <div class="card plots">
+  <div><label>Original (red = removed)</label><canvas id="c1"></canvas></div>
+  <div><label>Cleaned</label><canvas id="c2"></canvas></div>
+ </div>
+ <div class="card row"><button id="dl">Download cleaned .fit</button><span class="msg" id="ver"></span></div>
+</div>
+</main>
+<div id="tt"></div>
+<script>
+const K=180/2147483648, INV=0x7FFFFFFF;
+let U=null, outBlob=null, outName='', fileName='';
+
+function crc16(a,s,e,crc){const T=[0,0xCC01,0xD801,0x1400,0xF001,0x3C00,0x2800,0xE401,0xA001,0x6C00,0x7800,0xB401,0x5000,0x9C01,0x8801,0x4400];
+ for(let i=s;i<e;i++){const b=a[i];let t=T[crc&15];crc=(crc>>4)&0xFFF;crc=crc^t^T[b&15];t=T[crc&15];crc=(crc>>4)&0xFFF;crc=crc^t^T[(b>>4)&15];}return crc}
+
+function parse(u8){
+ const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength),segs=[];let p=0,n=0;
+ while(p<u8.length){
+  const hs=u8[p];
+  if((hs!==12&&hs!==14)||String.fromCharCode(...u8.subarray(p+8,p+12))!=='.FIT')throw Error('This does not look like a FIT file.');
+  const ds=dv.getUint32(p+4,true),a=p+hs,b=a+ds;
+  if(b+2>u8.length)throw Error('FIT file is truncated.');
+  const defs={},msgs=[];let q=a;
+  while(q<b){
+   const h=u8[q],s=q;
+   if(!(h&0x80)&&(h&0x40)){
+    const le=u8[q+2]===0,g=dv.getUint16(q+3,le),nf=u8[q+5];let r=q+6,off=0;const fields=[];
+    for(let i=0;i<nf;i++){fields.push({n:u8[r],sz:u8[r+1],off});off+=u8[r+1];r+=3}
+    if(h&0x20){const nd=u8[r++];for(let i=0;i<nd;i++){off+=u8[r+1];r+=3}}
+    defs[h&15]={g,le,fields,size:off};q=r;msgs.push({s,e:q,def:null,i:n++});
+   }else{
+    const d=defs[(h&0x80)?((h>>5)&3):(h&15)];
+    if(!d)throw Error('Corrupt FIT file (missing definition).');
+    q+=1+d.size;msgs.push({s,e:q,def:d,i:n++});
+   }
+  }
+  segs.push({p,hs,a,b,msgs});p=b+2;
+ }
+ return {u8,dv,segs,msgs:segs.flatMap(s=>s.msgs)};
+}
+const fld=(m,n)=>m.def.fields.find(f=>f.n===n&&f.sz===4);
+function get(m,n){const f=fld(m,n);if(!f)return null;const v=U.dv.getInt32(m.s+1+f.off,m.def.le);return v===INV?null:v}
+function hav(a,b,c,d){const R=6371000,p=Math.PI/180,x=(c-a)*p,y=(d-b)*p;
+ const h=Math.sin(x/2)**2+Math.cos(a*p)*Math.cos(c*p)*Math.sin(y/2)**2;return 2*R*Math.asin(Math.sqrt(h))}
+const med=a=>{const s=[...a].sort((x,y)=>x-y),m=s.length>>1;return s.length%2?s[m]:(s[m-1]+s[m])/2};
+
+function analyze(jumpKm,clusKm){
+ const msgs=U.msgs,pos=[];
+ msgs.forEach(m=>{if(m.def&&m.def.g===20){const a=get(m,0),b=get(m,1);
+  if(a!=null&&b!=null&&Math.abs(a*K)<=90)pos.push({i:m.i,a,b,la:a*K,lo:b*K,bad:false})}});
+ if(!pos.length)throw Error('No GPS positions found in this file.');
+ const sg=[[]];
+ pos.forEach((p,k)=>{if(k&&hav(pos[k-1].la,pos[k-1].lo,p.la,p.lo)>jumpKm*1000)sg.push([]);sg[sg.length-1].push(p)});
+ const ce=sg.map(s=>[med(s.map(p=>p.la)),med(s.map(p=>p.lo))]),par=sg.map((_,i)=>i);
+ const find=x=>{while(par[x]!==x){par[x]=par[par[x]];x=par[x]}return x};
+ for(let i=0;i<sg.length;i++)for(let j=i+1;j<sg.length;j++)
+  if(hav(ce[i][0],ce[i][1],ce[j][0],ce[j][1])<clusKm*1000)par[find(i)]=find(j);
+ const w={};sg.forEach((s,k)=>w[find(k)]=(w[find(k)]||0)+s.length);
+ const main=+Object.keys(w).reduce((a,b)=>w[a]>=w[b]?a:b);
+ sg.forEach((s,k)=>{if(find(k)!==main)s.forEach(p=>p.bad=true)});
+ const st=new Array(msgs.length).fill(null);pos.forEach(p=>st[p.i]=p.bad);
+ const pv=[],nx=[];let s=null;
+ for(let i=0;i<msgs.length;i++){if(st[i]!==null)s=st[i];pv[i]=s}
+ s=null;for(let i=msgs.length-1;i>=0;i--){if(st[i]!==null)s=st[i];nx[i]=s}
+ const bad=new Set(pos.filter(p=>p.bad).map(p=>p.i));
+ msgs.forEach((m,i)=>{if(st[i]===null&&m.def&&m.def.g===20){
+  const sd=[pv[i],nx[i]].filter(x=>x!==null);if(sd.length&&sd.every(Boolean))bad.add(i)}});
+ let nJ=0,pb=false;pos.forEach(p=>{if(p.bad&&!pb)nJ++;pb=p.bad});
+ return {pos,bad,nJ,nSeg:sg.length,nGrp:new Set(sg.map((_,k)=>find(k))).size};
+}
+
+function build(an,blank,clusKm){
+ const buf=U.u8.slice(),dv=new DataView(buf.buffer);
+ const good=an.pos.filter(p=>!p.bad),sample=good.filter((_,i)=>i%50===0);
+ const near=(a,b)=>a!=null&&b!=null&&sample.some(p=>hav(a*K,b*K,p.la,p.lo)<clusKm*1000);
+ const set=(m,n,v)=>{const f=fld(m,n);if(f)dv.setInt32(m.s+1+f.off,v,m.def.le)};
+ const la=good.map(p=>p.a),lo=good.map(p=>p.b);
+ const mx=a=>a.reduce((x,y)=>Math.max(x,y)),mn=a=>a.reduce((x,y)=>Math.min(x,y));
+ U.msgs.forEach(m=>{
+  if(!m.def)return;const g=m.def.g;
+  if(g===20&&blank&&an.bad.has(m.i)){set(m,0,INV);set(m,1,INV)}
+  if(g===18||g===19){
+   for(const [a,b] of (g===19?[[3,4],[5,6]]:[[3,4]]))
+    if(!near(get(m,a),get(m,b))){set(m,a,INV);set(m,b,INV)}
+   if(g===18&&good.length){set(m,29,mx(la));set(m,30,mx(lo));set(m,31,mn(la));set(m,32,mn(lo))}
+  }
+ });
+ const out=[];
+ for(const sg of U.segs){
+  const ch=sg.msgs.filter(m=>blank||!an.bad.has(m.i)).map(m=>buf.subarray(m.s,m.e));
+  const size=ch.reduce((a,c)=>a+c.length,0),h=buf.slice(sg.p,sg.p+sg.hs),hv=new DataView(h.buffer);
+  hv.setUint32(4,size,true);
+  if(sg.hs===14)hv.setUint16(12,crc16(h,0,12,0),true);
+  let crc=crc16(h,0,h.length,0);ch.forEach(c=>crc=crc16(c,0,c.length,crc));
+  out.push(h);for(const c of ch)out.push(c);out.push(new Uint8Array([crc&255,crc>>8]));
+ }
+ return new Blob(out,{type:'application/octet-stream'});
+}
+
+async function verify(blob){
+ const u=new Uint8Array(await blob.arrayBuffer()),r=parse(u);
+ for(const s of r.segs){const c=crc16(u,s.p,s.b,0);if(c!==(u[s.b]|(u[s.b+1]<<8)))return false}
+ return true;
+}
+
+function draw(cv,pts,useBad){
+ const r=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;cv.width=W*r;cv.height=H*r;
+ const c=cv.getContext('2d');c.scale(r,r);if(!pts.length)return;
+ const k=Math.cos(pts[0].la*Math.PI/180);let x0=1e9,x1=-1e9,y0=1e9,y1=-1e9;
+ for(const p of pts){const x=p.lo*k;if(x<x0)x0=x;if(x>x1)x1=x;if(p.la<y0)y0=p.la;if(p.la>y1)y1=p.la}
+ const pad=12,s=Math.min((W-2*pad)/((x1-x0)||1e-6),(H-2*pad)/((y1-y0)||1e-6));
+ const cs=getComputedStyle(document.documentElement),B=cs.getPropertyValue('--bad'),G=cs.getPropertyValue('--good');
+ for(const pass of [true,false])for(const p of pts){
+  if(useBad&&p.bad!==pass)continue;if(!useBad&&pass)continue;
+  c.fillStyle=p.bad?B:G;c.fillRect(pad+(p.lo*k-x0)*s,H-pad-(p.la-y0)*s,2.5,2.5)}
+}
+
+
+const SPORTS={0:'Generic',1:'Running',2:'Cycling',3:'Transition',4:'Fitness equipment',5:'Swimming',6:'Basketball',7:'Soccer',8:'Tennis',10:'Training',11:'Walking',12:'Cross-country skiing',13:'Alpine skiing',14:'Snowboarding',15:'Rowing',16:'Mountaineering',17:'Hiking',18:'Multisport',19:'Paddling',21:'E-biking',25:'Golf',27:'Horseback riding',30:'Inline skating',31:'Rock climbing',32:'Sailing',33:'Ice skating',35:'Snowshoeing',37:'Stand-up paddleboarding',38:'Surfing',41:'Kayaking',42:'Rafting',43:'Windsurfing',44:'Kitesurfing',47:'Boxing',53:'Diving'};
+const esc=t=>String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function uf(m,n){const f=m.def.fields.find(x=>x.n===n);if(!f)return null;const o=m.s+1+f.off,le=m.def.le;
+ const v=f.sz===1?U.u8[o]:f.sz===2?U.dv.getUint16(o,le):f.sz===4?U.dv.getUint32(o,le):null;
+ return v===null||v===(f.sz===1?255:f.sz===2?65535:4294967295)?null:v}
+function sf(m,n){const f=m.def.fields.find(x=>x.n===n);if(!f)return null;const o=m.s+1+f.off;
+ let e=o;while(e<o+f.sz&&U.u8[e])e++;const t=new TextDecoder().decode(U.u8.subarray(o,e));return t||null}
+function dur(s){if(s==null)return '—';s=Math.round(s);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
+ return d?d+'d '+h+'h '+m+'m':h+'h '+m+'m '+(s%60)+'s'}
+function getDetails(name){
+ const by=g=>U.msgs.find(m=>m.def&&m.def.g===g),ses=by(18),act=by(34),sp=by(12);
+ const idm=/^(\d{6,})/.exec(name||'');
+ const sport=ses&&uf(ses,5)!=null?uf(ses,5):sp?uf(sp,0):null;
+ const start=(ses&&uf(ses,2))??(act&&uf(act,253))??null;
+ const off=act&&uf(act,5)!=null&&uf(act,253)!=null?uf(act,5)-uf(act,253):null;
+ let date='—';
+ if(start!=null)date=new Date((start+(off||0)+631065600)*1000).toISOString().replace('T',' ').slice(0,16)+(off==null?' UTC':'');
+ const dist=ses&&uf(ses,9)!=null?uf(ses,9)/100:null,timer=ses&&uf(ses,8)!=null?uf(ses,8)/1000:null,el=ses&&uf(ses,7)!=null?uf(ses,7)/1000:null;
+ return [
+  ['Activity ID',idm?idm[1]:'—','The Garmin Connect activity number. It is not stored inside the FIT file itself, so it is taken from the digits at the start of the file name (for example 12345678901_ACTIVITY.fit). If you renamed the file, a dash is shown.'],
+  ['Activity type',sport==null?'—':(SPORTS[sport]||'Sport #'+sport),'The sport recorded by the watch, read from the session summary stored in the file.'],
+  ['Description',(sp&&sf(sp,3))||'—','The activity profile name stored in the file (for example "My Hike"). The title and description text you write in Garmin Connect are not part of the FIT file, so they cannot be shown here.'],
+  ['Date',date,'Start date and time of the activity, in the local time of the place where it was recorded (calculated from the time-zone offset stored in the file). If the file has no offset, UTC is shown.'],
+  ['Total distance',dist==null?'—':(dist/1000).toFixed(2)+' km','Total distance as calculated by the watch and stored in the file. Cleaning does not recalculate it, so it may still include distance from the fake GPS jumps.'],
+  ['Total duration',dur(timer)+(el!=null?'<small style="display:block;font-size:13px;font-weight:400;color:var(--mut)">elapsed '+dur(el)+'</small>':''),'Timer time: how long the activity timer was running, with paused time excluded. The line below it shows elapsed time, from the start to the end of the recording including pauses.']
+ ];
+}
+function renderDetails(){
+ document.getElementById('det').innerHTML=getDetails(fileName).map(([a,b,t])=>'<div class="stat"><b>'+(a==='Total duration'?b:esc(b))+'</b><span>'+a+' <i class="tip" tabindex="0" data-tip="'+esc(t)+'">i</i></span></div>').join('');
+}
+
+async function run(){
+ const err=document.getElementById('err');err.textContent='';
+ try{
+  const jump=+document.getElementById('jump').value||2,clus=+document.getElementById('clus').value||50;
+  const blank=true;
+  const an=analyze(jump,clus);outBlob=build(an,blank,clus);
+  const nb=an.pos.filter(p=>p.bad).length,total=U.msgs.filter(m=>m.def&&m.def.g===20).length;
+  const st=[
+   ['GPS points',an.pos.length,"Number of records in the file that contain a valid GPS position. Records where the watch had no GPS fix are not counted."],
+   ['Removed points',nb+' ('+(100*nb/an.pos.length).toFixed(1)+'%)',"GPS positions that were erased because they belong to a wrong location (any piece outside the largest location group). Only the position is erased. Every other value in those records (heart rate, elevation, temperature, cadence, etc.) is kept. Shown with the percentage of all GPS points."],
+   ['Removed jumps',an.nJ,"How many separate times the recording jumped away to a wrong location and came back. Several wrong pieces in a row count as one jump. A wrong stretch that lasts until the end of the recording also counts as one."],
+   ['Location groups',an.nGrp,"Number of distinct places found after grouping the track pieces. 2 is typical: your real route plus the wrong location. A higher number means several far-apart places were found, so check the plots to make sure no real part of your trip was erased."],
+   ['Records kept',total,"Number of recording samples (one per second or so, each holding heart rate, elevation, etc.) in the output file. It always equals the original count, because records are never deleted, only their positions are erased."]];
+  document.getElementById('stats').innerHTML=st.map(([a,b,t])=>'<div class="stat"><b>'+b+'</b><span>'+a+' <i class="tip" tabindex="0" data-tip="'+t.replace(/"/g,'&quot;')+'">i</i></span></div>').join('');
+  document.getElementById('res').classList.remove('hide');renderDetails();
+  draw(document.getElementById('c1'),an.pos,true);draw(document.getElementById('c2'),an.pos.filter(p=>!p.bad),false);
+  const ok=await verify(outBlob),v=document.getElementById('ver');
+  v.textContent=ok?'✓ Output re-read successfully, structure and CRC valid.':'⚠ Output failed verification, do not use it.';
+ }catch(e){err.textContent=e.message;document.getElementById('res').classList.add('hide')}
+}
+
+async function load(f){
+ if(!f)return;
+ try{U=parse(new Uint8Array(await f.arrayBuffer()));fileName=f.name;outName=f.name.replace(/\.fit$/i,'')+'_clean.fit';await run()}
+ catch(e){document.getElementById('err').textContent=e.message;document.getElementById('res').classList.add('hide')}
+}
+const drop=document.getElementById('drop'),inp=document.getElementById('file');
+drop.onclick=()=>inp.click();inp.onchange=()=>load(inp.files[0]);
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('on')};
+drop.ondragleave=()=>drop.classList.remove('on');
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove('on');load(e.dataTransfer.files[0])};
+['jump','clus'].forEach(id=>document.getElementById(id).onchange=()=>U&&run());
+document.getElementById('dl').onclick=()=>{if(!outBlob)return;
+ const a=document.createElement('a');a.href=URL.createObjectURL(outBlob);a.download=outName;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)};
+const tt=document.getElementById('tt');
+function showTip(el){tt.textContent=el.dataset.tip;tt.style.display='block';
+ const r=el.getBoundingClientRect(),w=tt.offsetWidth,h=tt.offsetHeight;
+ let x=Math.max(8,Math.min(r.left+r.width/2-w/2,innerWidth-w-8)),y=r.bottom+8;
+ if(y+h>innerHeight-8)y=r.top-h-8;tt.style.left=x+'px';tt.style.top=Math.max(8,y)+'px'}
+const hideTip=()=>tt.style.display='none';
+document.addEventListener('mouseover',e=>{const t=e.target.closest('.tip');if(t)showTip(t)});
+document.addEventListener('mouseout',e=>{if(e.target.closest('.tip'))hideTip()});
+document.addEventListener('focusin',e=>{const t=e.target.closest('.tip');if(t)showTip(t)});
+document.addEventListener('focusout',hideTip);
+document.addEventListener('click',e=>{const t=e.target.closest('.tip');if(t){e.preventDefault();showTip(t)}else hideTip()});
+</script></body></html>
